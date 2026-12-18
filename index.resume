@@ -1,0 +1,179 @@
+import os
+import re
+import sqlite3
+from datetime import datetime
+from flask import Flask, render_template, request, redirect, url_for, flash
+from werkzeug.utils import secure_filename
+from PyPDF2 import PdfReader
+
+app = Flask(__name__)
+app.secret_key = "change-this-secret-key"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
+DATABASE = os.path.join(BASE_DIR, "database.db")
+ALLOWED_EXTENSIONS = {"pdf"}
+app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
+
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+SKILL_BANK = [
+    "python", "java", "c", "c++", "javascript", "html", "css", "sql",
+    "flask", "django", "react", "node.js", "machine learning", "deep learning",
+    "data analysis", "pandas", "numpy", "excel", "tableau", "power bi",
+    "communication", "problem solving", "teamwork", "leadership",
+    "git", "github", "aws", "docker", "nlp"
+]
+
+def get_db():
+    conn = sqlite3.connect(DATABASE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS analyses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT NOT NULL,
+                candidate_name TEXT,
+                email TEXT,
+                score INTEGER,
+                matched_skills TEXT,
+                missing_skills TEXT,
+                created_at TEXT
+            )
+        """)
+
+def allowed_file(filename):
+    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def extract_pdf_text(path):
+    reader = PdfReader(path)
+    pages = []
+    for page in reader.pages:
+        pages.append(page.extract_text() or "")
+    return "\n".join(pages)
+
+def find_email(text):
+    match = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)
+    return match.group(0) if match else "Not found"
+
+def find_name(text):
+    # Simple heuristic: use the first non-empty line as the candidate name.
+    for line in text.splitlines():
+        cleaned = re.sub(r"\s+", " ", line).strip()
+        if cleaned and len(cleaned) < 60 and "@" not in cleaned:
+            return cleaned
+    return "Not identified"
+
+def analyze_resume(text, job_description=""):
+    text_lower = text.lower()
+    jd_lower = job_description.lower()
+
+    resume_skills = [skill for skill in SKILL_BANK if skill in text_lower]
+    if jd_lower.strip():
+        required_skills = [skill for skill in SKILL_BANK if skill in jd_lower]
+    else:
+        required_skills = resume_skills
+
+    matched = [skill for skill in required_skills if skill in resume_skills]
+    missing = [skill for skill in required_skills if skill not in resume_skills]
+
+    if required_skills:
+        match_score = round((len(matched) / len(required_skills)) * 100)
+    else:
+        match_score = min(100, len(resume_skills) * 8)
+
+    sections = ["education", "experience", "skills", "project"]
+    section_count = sum(1 for section in sections if section in text_lower)
+    completeness_score = round((section_count / len(sections)) * 100)
+    overall_score = round((match_score * 0.75) + (completeness_score * 0.25))
+
+    suggestions = []
+    if "education" not in text_lower:
+        suggestions.append("Add a clearly titled Education section.")
+    if "experience" not in text_lower:
+        suggestions.append("Add an Experience or Internship section.")
+    if "project" not in text_lower:
+        suggestions.append("Include relevant academic or personal projects.")
+    if not resume_skills:
+        suggestions.append("Add a Skills section with relevant technical and soft skills.")
+    if missing:
+        suggestions.append("If you genuinely have these skills, include them clearly: " + ", ".join(missing[:8]) + ".")
+    if not suggestions:
+        suggestions.append("Your resume contains the main sections and relevant skills. Keep bullet points specific and measurable.")
+
+    return {
+        "score": overall_score,
+        "match_score": match_score,
+        "completeness_score": completeness_score,
+        "matched": matched,
+        "missing": missing,
+        "all_skills": resume_skills,
+        "suggestions": suggestions
+    }
+
+@app.route("/", methods=["GET", "POST"])
+def index():
+    if request.method == "POST":
+        if "resume" not in request.files:
+            flash("Please choose a PDF resume.")
+            return redirect(url_for("index"))
+
+        file = request.files["resume"]
+        job_description = request.form.get("job_description", "").strip()
+
+        if not file or file.filename == "":
+            flash("Please choose a resume file.")
+            return redirect(url_for("index"))
+        if not allowed_file(file.filename):
+            flash("Only PDF files are supported.")
+            return redirect(url_for("index"))
+
+        filename = secure_filename(file.filename)
+        unique_name = datetime.now().strftime("%Y%m%d%H%M%S") + "_" + filename
+        path = os.path.join(UPLOAD_FOLDER, unique_name)
+        file.save(path)
+
+        try:
+            resume_text = extract_pdf_text(path)
+            if not resume_text.strip():
+                raise ValueError("No readable text found. Please upload a text-based PDF.")
+            result = analyze_resume(resume_text, job_description)
+            candidate_name = find_name(resume_text)
+            email = find_email(resume_text)
+
+            with get_db() as conn:
+                cursor = conn.execute("""
+                    INSERT INTO analyses
+                    (filename, candidate_name, email, score, matched_skills, missing_skills, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    filename, candidate_name, email, result["score"],
+                    ", ".join(result["matched"]), ", ".join(result["missing"]),
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                ))
+                analysis_id = cursor.lastrowid
+
+            return render_template(
+                "result.html", result=result, candidate_name=candidate_name,
+                email=email, filename=filename, analysis_id=analysis_id
+            )
+        except Exception as error:
+            if os.path.exists(path):
+                os.remove(path)
+            flash("Could not analyze this PDF: " + str(error))
+            return redirect(url_for("index"))
+
+    return render_template("index.html")
+
+@app.route("/history")
+def history():
+    with get_db() as conn:
+        records = conn.execute("SELECT * FROM analyses ORDER BY id DESC").fetchall()
+    return render_template("history.html", records=records)
+
+if __name__ == "__main__":
+    init_db()
+    app.run(debug=True)
